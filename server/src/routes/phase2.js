@@ -28,6 +28,63 @@ function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+// Send payment event to n8n.
+// Notification failure must never undo a recorded payment.
+async function notifyN8nPaymentCreated(member, payment) {
+  if (!member || member.whatsappConsent !== true || !member.phone) {
+    return;
+  }
+
+  const webhookUrl = process.env.N8N_PAYMENT_CREATED_WEBHOOK_URL;
+  const webhookSecret = process.env.N8N_WEBHOOK_SECRET;
+
+  if (!webhookUrl || !webhookSecret) {
+    console.warn("Payment notification skipped: n8n configuration missing");
+    return;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    const response = await fetch(webhookUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-vyntarafit-secret": webhookSecret
+      },
+      body: JSON.stringify({
+        event: "payment.created",
+        gymId: String(member.gymId),
+        memberId: String(member._id),
+        memberName: member.name,
+        phone: member.phone,
+        whatsappConsent: true,
+        paymentId: String(payment._id),
+        amountPaise: payment.amountPaise,
+        method: payment.method,
+        note: payment.note || "",
+        paymentDate: payment.createdAt || new Date()
+      }),
+      signal: controller.signal
+    });
+
+    if (!response.ok) {
+      console.error(
+        "n8n payment notification failed:",
+        response.status,
+        await response.text()
+      );
+    } else {
+      console.log("Payment notification sent to n8n");
+    }
+  } catch (error) {
+    console.error("n8n payment notification error:", error.message);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 // 1. Search and filter members
 router.get("/members", async (req, res, next) => {
   try {
@@ -81,7 +138,6 @@ router.get("/members", async (req, res, next) => {
       total,
       pages: Math.ceil(total / limit)
     });
-
   } catch (error) {
     next(error);
   }
@@ -123,9 +179,7 @@ router.patch("/members/:id", async (req, res, next) => {
       update.phone = String(update.phone).replace(/\D/g, "");
 
       if (update.phone.length < 10 || update.phone.length > 15) {
-        return res.status(400).json({
-          message: "Invalid phone number"
-        });
+        return res.status(400).json({ message: "Invalid phone number" });
       }
     }
 
@@ -155,7 +209,6 @@ router.patch("/members/:id", async (req, res, next) => {
     }
 
     res.json({ message: "Member updated", member });
-
   } catch (error) {
     if (error.code === 11000) {
       return res.status(409).json({
@@ -166,7 +219,7 @@ router.patch("/members/:id", async (req, res, next) => {
   }
 });
 
-// 3. Archive member instead of permanently deleting history
+// 3. Archive member
 router.delete("/members/:id", async (req, res, next) => {
   try {
     if (!validId(req.params.id)) {
@@ -193,14 +246,12 @@ router.delete("/members/:id", async (req, res, next) => {
     }
 
     res.json({ message: "Member archived successfully" });
-
   } catch (error) {
     next(error);
   }
 });
 
 // 4. Record manual cash / UPI payment
-// Payments are counted against the member's current membership period.
 router.post("/members/:id/payments", async (req, res, next) => {
   try {
     if (!validId(req.params.id)) {
@@ -250,7 +301,6 @@ router.post("/members/:id/payments", async (req, res, next) => {
       recordedBy: userId(req)
     });
 
-    // Include older payment records that predate the membershipStartDate field.
     const totals = await Payment.aggregate([
       {
         $match: {
@@ -283,6 +333,9 @@ router.post("/members/:id/payments", async (req, res, next) => {
         : "pending";
 
     await member.save();
+
+    // Fire notification after the payment is saved.
+    void notifyN8nPaymentCreated(member, payment);
 
     res.status(201).json({
       message: "Payment recorded",
@@ -319,7 +372,6 @@ router.get("/members/:id/payments", async (req, res, next) => {
     }).sort({ createdAt: -1 });
 
     res.json({ payments });
-
   } catch (error) {
     next(error);
   }
@@ -350,15 +402,17 @@ router.post("/members/:id/renew", async (req, res, next) => {
 
     const durationDays = Number(plan.durationDays);
 
-    if (!Number.isInteger(durationDays) ||
-        durationDays < 1 || durationDays > 3660) {
-      return res.status(400).json({
-        message: "Invalid plan duration"
-      });
+    if (
+      !Number.isInteger(durationDays) ||
+      durationDays < 1 ||
+      durationDays > 3660
+    ) {
+      return res.status(400).json({ message: "Invalid plan duration" });
     }
 
     const paymentInput = req.body.payment;
     let renewedMemberId;
+    let renewalPaymentId = null;
 
     await session.withTransaction(async () => {
       const member = await Member.findOne({
@@ -374,9 +428,10 @@ router.post("/members/:id/renew", async (req, res, next) => {
       }
 
       if (member.membershipStatus === "paused") {
-        throw Object.assign(new Error("Unpause membership before renewal"), {
-          status: 400
-        });
+        throw Object.assign(
+          new Error("Unpause membership before renewal"),
+          { status: 400 }
+        );
       }
 
       const now = new Date();
@@ -404,26 +459,36 @@ router.post("/members/:id/renew", async (req, res, next) => {
         const amountPaise = Number(paymentInput.amountPaise);
         const method = paymentInput.method;
 
-        if (!Number.isSafeInteger(amountPaise) ||
-            amountPaise < 1 ||
-            !["cash", "upi", "other"].includes(method)) {
+        if (
+          !Number.isSafeInteger(amountPaise) ||
+          amountPaise < 1 ||
+          !["cash", "upi", "other"].includes(method)
+        ) {
           throw Object.assign(
             new Error("Invalid renewal payment details"),
             { status: 400 }
           );
         }
 
-        await Payment.create([{
-          gymId: gymId(req),
-          memberId: member._id,
-          membershipStartDate: renewalStart,
-          amountPaise,
-          method,
-          note: String(paymentInput.note || "Membership renewal").slice(0, 300),
-          recordedBy: userId(req)
-        }], { session });
+        const createdPayments = await Payment.create(
+          [{
+            gymId: gymId(req),
+            memberId: member._id,
+            membershipStartDate: renewalStart,
+            amountPaise,
+            method,
+            note: String(
+              paymentInput.note || "Membership renewal"
+            ).slice(0, 300),
+            recordedBy: userId(req)
+          }],
+          { session }
+        );
+
+        renewalPaymentId = createdPayments[0]._id;
 
         const planPricePaise = Number(plan.pricePaise || 0);
+
         member.paymentStatus =
           planPricePaise > 0 && amountPaise >= planPricePaise
             ? "paid"
@@ -432,7 +497,7 @@ router.post("/members/:id/renew", async (req, res, next) => {
         member.paymentStatus = "pending";
       }
 
-            await member.save({ session });
+      await member.save({ session });
       renewedMemberId = member._id;
     });
 
@@ -441,11 +506,19 @@ router.post("/members/:id/renew", async (req, res, next) => {
       gymId: gymId(req)
     }).populate("planId", "name durationDays pricePaise");
 
+    // Notify n8n only after the transaction has committed.
+    if (renewalPaymentId) {
+      const renewalPayment = await Payment.findById(renewalPaymentId);
+
+      if (renewalPayment) {
+        void notifyN8nPaymentCreated(member, renewalPayment);
+      }
+    }
+
     res.json({
       message: "Membership renewed successfully",
       member
     });
-
   } catch (error) {
     if (error.status) {
       return res.status(error.status).json({ message: error.message });
@@ -527,7 +600,6 @@ router.get("/dashboard", async (req, res, next) => {
       revenuePaise: revenue[0]?.totalPaise || 0,
       paymentCount: revenue[0]?.paymentCount || 0
     });
-
   } catch (error) {
     next(error);
   }
